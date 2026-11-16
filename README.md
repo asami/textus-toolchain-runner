@@ -65,10 +65,14 @@ Converts multiple SVG pages into one multi-page PDF.
 textus-toolchain-runner convert-svg-pages-to-pdf --svgFiles main.svg,detail.svg --out print.pdf
 ```
 
-Implementation note: the component runs the configured Docker command with the
-Textus toolchain image and invokes the image-level `svg-pages-to-pdf` subcommand.
-That subcommand is part of the toolchain image contract; the Textus component
-owns Docker invocation, workspace mounting, and operation results.
+PDF conversion uses the host-managed `toolchain-svg-pages-to-pdf` process
+capability. The runtime owns Docker selection, admission, finite limits and the
+read-only WorkArea mount; PDF bytes return through bounded stdout. The retained
+`dockerCommand` parameter accepts only literal `docker` when supplied, and
+nonempty `workDir` overrides return invalid input. Image selection requires an
+exact host template and capability grant. See [Managed PDF execution](docs/spec/managed-pdf-execution.md)
+for the request contract and host plan. Web rendering retains its existing path
+and is outside this PDF capability.
 
 ### Failure Results
 

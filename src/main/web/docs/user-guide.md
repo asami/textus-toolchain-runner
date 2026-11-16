@@ -70,6 +70,20 @@ textus:
       image: ghcr.io/asami/textus-toolchain:latest
 ```
 
+## Managed PDF Prerequisites
+
+Before using either PDF operation, the runtime host must install the finite
+`toolchain-svg-pages-to-pdf` program and grant it to
+`org.simplemodeling.textus.ToolchainRunner`. The selected image must match an
+exact literal template. The runtime selects Docker and the WorkArea; SVG inputs
+are mounted read-only and bounded stdout returns the PDF. The retained
+`dockerCommand` accepts absence or literal `docker`, and nonempty `workDir`
+overrides are invalid input. There is no shell fallback.
+
+See the [managed PDF specification](https://github.com/asami/textus-toolchain-runner/blob/main/docs/spec/managed-pdf-execution.md)
+for the complete host-plan example and finite limits. These prerequisites apply
+to PDF conversion; `renderWebPage` retains its separate existing path.
+
 ## Component Operations
 
 ### convertSvgToPdf
@@ -92,11 +106,14 @@ textus-toolchain-runner convert-svg-pages-to-pdf \
 
 ### Conversion Failure Results
 
-Failed conversion responses set `valid: false` and can include `failureKind`.
+Locally classified input/process failures return records with `valid: false`
+and can include `failureKind`.
 `invalid-input` means the caller must correct a missing or invalid SVG/input.
-`execution-failed` means the Docker/toolchain command failed or did not write
-the requested artifact. The field is optional for compatibility with artifacts
-from earlier Toolchain Runner releases.
+`execution-failed` means the managed process failed or returned an incomplete
+or invalid PDF capture. Runtime admission refusals, such as a missing grant
+or unapproved image, propagate as structured CNCF Consequence failures rather
+than record responses. Consumers must handle both failure paths. The field
+is optional for compatibility with earlier Toolchain Runner releases.
 
 The provider-neutral `ToolchainRunner` SPI preserves this value in
 `ToolchainArtifactResponse.metadata.failureKind`.
@@ -111,8 +128,8 @@ rendered-HTML normalization boundary.
 ## When to Use the Component
 
 Use the component or ToolchainRunner SPI when the caller runs inside CNCF and
-needs structured operation results, CallTree/observability, configured Docker
-command selection, and controlled workspace handling.
+needs structured operation results and CallTree/observability. PDF conversion
+uses runtime-owned process admission and controlled workspace handling.
 
 Sanpomap uses this path when it generates SVG pages and delegates PDF conversion
 to ToolchainRunner.

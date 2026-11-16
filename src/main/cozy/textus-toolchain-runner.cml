@@ -60,8 +60,12 @@ toolchain Docker image.
 
 #### convertSvgToPdf
 
-Converts one SVG file to one PDF file by running the `svg-pages-to-pdf`
-toolchain command inside the Textus toolchain Docker image.
+Converts one bounded SVG file to one PDF through the runtime-managed
+`toolchain-svg-pages-to-pdf` capability. The host authorizes the selected image,
+Docker executable and read-only WorkArea mount; bounded stdout carries the PDF.
+`dockerCommand` is retained for compatibility and accepts only literal `docker`
+when supplied. A nonempty `workDir` override is invalid input. Runtime admission
+failure has no shell fallback.
 
 ##### TYPE
 
@@ -95,8 +99,12 @@ ToolchainArtifactResult
 
 #### convertSvgPagesToPdf
 
-Converts multiple SVG files to a single multi-page PDF by running the
-`svg-pages-to-pdf` toolchain command inside the Textus toolchain Docker image.
+Converts one to sixteen ordered SVG files to one multi-page PDF through the
+runtime-managed `toolchain-svg-pages-to-pdf` capability. Each input is bounded to
+16 MiB and total input and PDF stdout to 64 MiB. The host authorizes the selected
+image, Docker executable and read-only WorkArea mount. `dockerCommand` remains
+on the wire and accepts only literal `docker` when supplied; a nonempty `workDir`
+override is invalid input. Runtime admission failure has no shell fallback.
 
 ##### TYPE
 

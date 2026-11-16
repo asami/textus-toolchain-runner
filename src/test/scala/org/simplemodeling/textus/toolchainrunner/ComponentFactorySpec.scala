@@ -1,14 +1,22 @@
 /*
  * @since   Jul.  2, 2026
- * @version Aug.  6, 2026
+ *  version Aug.  6, 2026
+ * @version Nov. 16, 2026
  * @author  ASAMI, Tomoharu
  */
 package org.simplemodeling.textus.toolchainrunner
 
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path, Paths}
+import java.nio.file.{Files, Paths}
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
+import org.goldenport.Consequence
 import org.goldenport.cncf.component.{ComponentCreate, ComponentOrigin}
-import org.goldenport.cncf.context.ExecutionContext
+import org.goldenport.cncf.config.RuntimeConfig
+import org.goldenport.cncf.context.GlobalContext
+import org.goldenport.cncf.workarea.WorkAreaSpace
+import org.goldenport.cncf.context.{ExecutionContext, ScopeContext, ScopeKind}
+import org.goldenport.cncf.processexecution.*
 import org.goldenport.cncf.spi.{SpiContract, SpiSelection}
 import org.goldenport.cncf.spi.toolchain.runner.{ConvertSvgPagesToPdfRequest, ToolchainRunner}
 import org.goldenport.cncf.subsystem.Subsystem
@@ -23,172 +31,265 @@ import org.scalatest.wordspec.AnyWordSpec
 import org.simplemodeling.textus.toolchainrunner.impl
 
 class ComponentFactorySpec extends AnyWordSpec with Matchers with GivenWhenThen {
+  private val _capability = impl.ManagedPdfConversion.capability
+  private val _image = "fake/textus-toolchain:latest"
+  private val _pdf = "%PDF-1.7\nmanaged fake PDF\n".getBytes(StandardCharsets.US_ASCII).toVector
+
   "ToolchainRunner component" should {
-    "publish ToolchainRunner as a CNCF SPI provider" in {
-      Given("a ToolchainRunner component and a fake docker command")
-      val component = _component_under_test()
+    "publish a ToolchainRunner SPI that inherits managed process admission" in {
+      Given("a component with a parent runtime scope, an admitted image and a deterministic PDF result")
+      val profile = _profile()
+      val component = _component_under_test(profile)
       given ExecutionContext = component.logic.executionContext()
-      val dir = Files.createTempDirectory("textus-toolchain-runner-spi-spec")
+      val dir = Files.createTempDirectory("toolchain-managed-spi")
       val svg = dir.resolve("main.svg")
       val out = dir.resolve("print.pdf")
-      val fakedocker = _fake_docker(dir)
-      Files.writeString(svg, """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"/>""", StandardCharsets.UTF_8)
-
-      When("the ToolchainRunner SPI provider is resolved from the component port")
+      val content = "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+      Files.writeString(svg, content)
       val provider = component.port.entries.collectFirst {
-        case x: impl.TextusToolchainRunnerProvider => x
+        case value: impl.TextusToolchainRunnerProvider => value
       }.get
-      val spi = provider
-        .provide(SpiContract("toolchain-runner", classOf[ToolchainRunner]), SpiSelection())
-        .toOption
-        .get
-      val response = spi.convertSvgPagesToPdf(
-        ConvertSvgPagesToPdfRequest(
-          svgFiles = Vector(svg.toString),
-          out = Some(out.toString),
-          dockerCommand = Some(fakedocker.toString),
-          dockerImage = Some("fake/textus-toolchain:latest")
-        )
-      ).toOption.get
+      val spi = provider.provide(SpiContract("toolchain-runner", classOf[ToolchainRunner]), SpiSelection()).TAKE
 
-      Then("the SPI delegates to the existing toolchain operation")
+      When("the provider converts one SVG through the actual operation")
+      val response = spi.convertSvgPagesToPdf(ConvertSvgPagesToPdfRequest(
+        svgFiles = Vector(svg.toString), out = Some(out.toString),
+        dockerCommand = Some("docker"), dockerImage = Some(_image)
+      )).TAKE
+
+      Then("the SPI returns the managed artifact and the driver sees bounded relative input")
       response.valid shouldBe true
       response.pageCount shouldBe 1
-      response.dockerImage shouldBe Some("fake/textus-toolchain:latest")
-      Files.readString(out, StandardCharsets.UTF_8) should include ("fake pdf")
+      response.out shouldBe Some(out.toAbsolutePath.normalize.toString)
+      response.dockerImage shouldBe Some(_image)
+      Files.readAllBytes(out).toVector shouldBe _pdf
+      val request = profile.driver.executions.map(_.request).head
+      request.capability shouldBe _capability
+      request.arguments shouldBe Vector(_image, "svg-pages-to-pdf", "--out", "/dev/stdout", "page-001.svg")
+      request.workingDirectory shouldBe None
+      request.outputs shouldBe empty
+      request.inputFiles.map(_.name.value) shouldBe Vector("page-001")
+      request.inputFiles.map(_.path.value) shouldBe Vector("page-001.svg")
+      request.inputFiles.head.content shouldBe content.getBytes(StandardCharsets.UTF_8).toVector
+      request.inputFiles.head.maximumBytes shouldBe 16L * 1024 * 1024
+      component.scopeContext shouldBe a [org.goldenport.cncf.component.Component.Context]
+      component.scopeContext.parent.get.processExecutionAdmissionOption should not be empty
     }
 
-    "preserve conversion failure classification through the ToolchainRunner SPI" in {
-      Given("a ToolchainRunner component and a missing SVG input")
-      val component = _component_under_test()
+    Vector(1, 2, 16).foreach { count =>
+      s"convert $count ordered pages through the managed UoW" in {
+        Given("distinct ordered SVG inputs and a host-authorized deterministic conversion")
+        val profile = _profile()
+        val component = _component_under_test(profile)
+        given ExecutionContext = component.logic.executionContext()
+        val dir = Files.createTempDirectory("toolchain-managed-pages")
+        val inputs = Vector.tabulate(count) { index =>
+          val path = dir.resolve(s"source-$index.svg")
+          Files.writeString(path, s"<svg><title>$index</title></svg>")
+          path
+        }
+        val out = dir.resolve("print.pdf")
+        val operation = if (count == 1) "convertSvgToPdf" else "convertSvgPagesToPdf"
+        val inputkey = if (count == 1) "svg" else "svgFiles"
+
+        When("the public PDF operation interprets the request")
+        val record = _operation_record(component, operation,
+          inputkey -> inputs.mkString(","), "out" -> out.toString, "dockerImage" -> _image)
+
+        Then("the result preserves page count and the request preserves input order and bytes")
+        record.getBoolean("valid") shouldBe Some(true)
+        record.getInt("pageCount") shouldBe Some(count)
+        record.getString("out") shouldBe Some(out.toAbsolutePath.normalize.toString)
+        record.getString("dockerImage") shouldBe Some(_image)
+        Files.readAllBytes(out).toVector shouldBe _pdf
+        profile.driver.executions.size shouldBe 1
+        val request = profile.driver.executions.head.request
+        val names = Vector.tabulate(count)(index => f"page-${index + 1}%03d.svg")
+        request.arguments shouldBe Vector(_image, "svg-pages-to-pdf", "--out", "/dev/stdout") ++ names
+        request.inputFiles.map(_.path.value) shouldBe names
+        request.inputFiles.map(_.content) shouldBe inputs.map(path => Files.readAllBytes(path).toVector)
+      }
+    }
+
+    Vector("missing", "directory", "empty", "too-many", "oversize", "docker-path", "docker-empty", "workdir", "nul-path").foreach { mode =>
+      s"refuse $mode input before managed process launch" in {
+        Given("a managed component and a request outside the PDF input contract")
+        val profile = _profile()
+        val component = _component_under_test(profile)
+        given ExecutionContext = component.logic.executionContext()
+        val dir = Files.createTempDirectory("toolchain-managed-invalid")
+        val svg = dir.resolve("page.svg")
+        Files.writeString(svg, "<svg/>")
+        val out = dir.resolve("print.pdf")
+        Files.writeString(out, "existing output")
+        if (mode == "oversize") {
+          val channel = FileChannel.open(svg, StandardOpenOption.WRITE)
+          try {
+            channel.position(16L * 1024 * 1024)
+            channel.write(java.nio.ByteBuffer.wrap(Array[Byte](0)))
+          } finally channel.close()
+        }
+        val files = mode match {
+          case "missing" => dir.resolve("missing.svg").toString
+          case "directory" => dir.toString
+          case "empty" => ""
+          case "too-many" => Vector.fill(17)(svg.toString).mkString(",")
+          case "nul-path" => "bad\u0000.svg"
+          case _ => svg.toString
+        }
+        val overrides = mode match {
+          case "docker-path" => Vector("dockerCommand" -> "/tmp/caller-docker")
+          case "docker-empty" => Vector("dockerCommand" -> "")
+          case "workdir" => Vector("workDir" -> dir.toString)
+          case _ => Vector.empty
+        }
+
+        When("the invalid conversion request is interpreted")
+        val record = _operation_record(component, "convertSvgPagesToPdf",
+          (Vector("svgFiles" -> files, "out" -> out.toString, "dockerImage" -> _image) ++ overrides)*)
+
+        Then("the operation reports invalid input and preserves the existing output")
+        record.getBoolean("valid") shouldBe Some(false)
+        record.getString("failureKind") shouldBe Some("invalid-input")
+        profile.driver.executions shouldBe empty
+        Files.readString(out) shouldBe "existing output"
+      }
+    }
+
+    "accept a complete six MiB map PDF under the finite stdout allowance" in {
+      Given("a host-authorized map conversion with a complete PDF capture larger than six MiB")
+      val bytes = _pdf ++ Vector.fill[Byte](6 * 1024 * 1024)(32.toByte)
+      val result = _result().copy(stdout = ProcessExecutionCapture(bytes, bytes.length.toLong, false))
+      val profile = _profile(result)
+      val component = _component_under_test(profile)
       given ExecutionContext = component.logic.executionContext()
-      val dir = Files.createTempDirectory("textus-toolchain-runner-spi-failure-spec")
-      val missing = dir.resolve("missing.svg")
-      val out = dir.resolve("print.pdf")
+      val dir = Files.createTempDirectory("toolchain-managed-map-size")
+      val svg = dir.resolve("map.svg")
+      val out = dir.resolve("map.pdf")
+      Files.writeString(svg, "<svg/>")
+
+      When("the actual PDF action validates the bounded map capture")
+      val record = _operation_record(component, "convertSvgToPdf",
+        "svg" -> svg.toString, "out" -> out.toString, "dockerImage" -> _image)
+
+      Then("the finite host limit admits the full map artifact")
+      record.getBoolean("valid") shouldBe Some(true)
+      Files.size(out) shouldBe bytes.length.toLong
+      profile.driver.executions.head.effectiveLimits.stdoutBytes shouldBe Some(64L * 1024 * 1024)
+    }
+
+    "preserve invalid-input classification through the ToolchainRunner SPI" in {
+      Given("a managed SPI provider and a missing SVG input")
+      val profile = _profile()
+      val component = _component_under_test(profile)
+      given ExecutionContext = component.logic.executionContext()
+      val dir = Files.createTempDirectory("toolchain-managed-spi-invalid")
       val provider = component.port.entries.collectFirst {
-        case x: impl.TextusToolchainRunnerProvider => x
+        case value: impl.TextusToolchainRunnerProvider => value
       }.get
-      val spi = provider
-        .provide(SpiContract("toolchain-runner", classOf[ToolchainRunner]), SpiSelection())
-        .toOption
-        .get
+      val spi = provider.provide(SpiContract("toolchain-runner", classOf[ToolchainRunner]), SpiSelection()).TAKE
 
-      When("the SPI delegates the invalid conversion request")
-      val response = spi.convertSvgPagesToPdf(
-        ConvertSvgPagesToPdfRequest(
-          svgFiles = Vector(missing.toString),
-          out = Some(out.toString)
-        )
-      ).toOption.get
+      When("the SPI receives an unavailable input")
+      val response = spi.convertSvgPagesToPdf(ConvertSvgPagesToPdfRequest(
+        svgFiles = Vector(dir.resolve("missing.svg").toString), out = Some(dir.resolve("out.pdf").toString)
+      )).TAKE
 
-      Then("the SPI response preserves the operation failure classification")
+      Then("the provider preserves the operation failure without invoking a process")
       response.valid shouldBe false
       response.metadata.get("failureKind") shouldBe Some("invalid-input")
-      Files.exists(out) shouldBe false
+      profile.driver.executions shouldBe empty
     }
 
-    "convert SVG pages to a PDF through the configured Docker command" in {
-      Given("a ToolchainRunner component and a fake docker command")
-      val component = _component_under_test()
-      given ExecutionContext = component.logic.executionContext()
-      val dir = Files.createTempDirectory("textus-toolchain-runner-spec")
-      val svg1 = dir.resolve("main.svg")
-      val svg2 = dir.resolve("detail.svg")
-      val out = dir.resolve("print.pdf")
-      val fakedocker = _fake_docker(dir)
-      Files.writeString(svg1, """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"/>""", StandardCharsets.UTF_8)
-      Files.writeString(svg2, """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"/>""", StandardCharsets.UTF_8)
+    Vector("unconfigured", "unknown", "no-grant", "image-denied").foreach { mode =>
+      s"preserve a structured $mode admission refusal without fallback" in {
+        Given("valid SVG input and a runtime that does not authorize the requested conversion")
+        val profile = _profile()
+        val component = _component_under_test(profile, mode)
+        given ExecutionContext = component.logic.executionContext()
+        val dir = Files.createTempDirectory("toolchain-managed-denied")
+        val svg = dir.resolve("page.svg")
+        val out = dir.resolve("print.pdf")
+        Files.writeString(svg, "<svg/>")
+        Files.writeString(out, "existing output")
+        val image = if (mode == "image-denied") "unapproved/image:latest" else _image
 
-      When("convertSvgPagesToPdf is executed")
-      val record = _operation_record(
-        component,
-        "convertSvgPagesToPdf",
-        "svgFiles" -> s"${svg1.toString},${svg2.toString}",
-        "out" -> out.toString,
-        "dockerCommand" -> fakedocker.toString,
-        "dockerImage" -> "fake/textus-toolchain:latest"
-      )
+        When("the actual action requests the capability")
+        val response = _operation_result(component, "convertSvgPagesToPdf",
+          "svgFiles" -> svg.toString, "out" -> out.toString, "dockerImage" -> image)
 
-      Then("a multi-page PDF artifact is reported")
-      record.getBoolean("valid") shouldBe Some(true)
-      record.getInt("pageCount") shouldBe Some(2)
-      record.getString("dockerImage") shouldBe Some("fake/textus-toolchain:latest")
-      Files.readString(out, StandardCharsets.UTF_8) should include ("fake pdf")
-      Files.readString(dir.resolve("fake-docker-args.txt"), StandardCharsets.UTF_8) should include ("svg-pages-to-pdf")
+        Then("admission remains a Consequence failure and no driver is invoked")
+        response.isSuccess shouldBe false
+        profile.driver.executions shouldBe empty
+        Files.readString(out) shouldBe "existing output"
+      }
     }
 
-    "classify missing SVG input without claiming a toolchain outage" in {
-      Given("a ToolchainRunner component and a path that does not identify an SVG file")
-      val component = _component_under_test()
-      given ExecutionContext = component.logic.executionContext()
-      val dir = Files.createTempDirectory("textus-toolchain-runner-invalid-input-spec")
-      val missing = dir.resolve("missing.svg")
-      val out = dir.resolve("print.pdf")
+    Vector(
+      ProcessExecutionTermination.Exited(23) -> "exit 23",
+      ProcessExecutionTermination.NotStarted -> "not started",
+      ProcessExecutionTermination.LaunchFailed -> "launch failed",
+      ProcessExecutionTermination.TimedOut -> "timed out",
+      ProcessExecutionTermination.Cancelled -> "cancelled",
+      ProcessExecutionTermination.TerminationUnconfirmed -> "not confirmed",
+      ProcessExecutionTermination.OutputLimitExceeded(ProcessExecutionStream.Stdout) -> "output limit",
+      ProcessExecutionTermination.ArtifactLimitExceeded -> "artifact limit"
+    ).foreach { case (termination, diagnostic) =>
+      s"reject $termination without publishing partial output" in {
+        Given("a managed process terminal outcome and an existing requested output")
+        val result = _result().copy(termination = termination)
+        val profile = _profile(result)
+        val component = _component_under_test(profile)
+        given ExecutionContext = component.logic.executionContext()
+        val dir = Files.createTempDirectory("toolchain-managed-terminal")
+        val svg = dir.resolve("page.svg")
+        val out = dir.resolve("print.pdf")
+        Files.writeString(svg, "<svg/>")
+        Files.writeString(out, "existing output")
 
-      When("convertSvgPagesToPdf is executed with the missing input")
-      val record = _operation_record(
-        component,
-        "convertSvgPagesToPdf",
-        "svgFiles" -> missing.toString,
-        "out" -> out.toString
-      )
+        When("the actual PDF action receives the managed terminal result")
+        val record = _operation_record(component, "convertSvgPagesToPdf",
+          "svgFiles" -> svg.toString, "out" -> out.toString, "dockerImage" -> _image)
 
-      Then("the response identifies the failure as invalid input")
-      record.getBoolean("valid") shouldBe Some(false)
-      record.getString("failureKind") shouldBe Some("invalid-input")
-      record.getString("message").getOrElse("") should include ("SVG file not found")
-      Files.exists(out) shouldBe false
+        Then("the safe diagnostic identifies the outcome and leaves the output intact")
+        record.getBoolean("valid") shouldBe Some(false)
+        record.getString("failureKind") shouldBe Some("execution-failed")
+        record.getString("message").get should include(diagnostic)
+        record.getString("message").get should not include "secret stderr"
+        profile.driver.executions.size shouldBe 1
+        Files.readString(out) shouldBe "existing output"
+      }
     }
 
-    "classify a failed toolchain command as an execution failure" in {
-      Given("a ToolchainRunner component, a valid SVG, and a failing Docker command")
-      val component = _component_under_test()
-      given ExecutionContext = component.logic.executionContext()
-      val dir = Files.createTempDirectory("textus-toolchain-runner-execution-failure-spec")
-      val svg = dir.resolve("main.svg")
-      val out = dir.resolve("print.pdf")
-      val failingdocker = _failing_docker(dir)
-      Files.writeString(svg, """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"/>""", StandardCharsets.UTF_8)
+    Vector("stdout-truncated", "stderr-truncated", "empty", "invalid-pdf", "byte-limit", "byte-count").foreach { mode =>
+      s"reject $mode successful-exit payload without output overwrite" in {
+        Given("an exit-zero process result with an incomplete or invalid PDF capture")
+        val base = _result()
+        val result = mode match {
+          case "stdout-truncated" => base.copy(stdout = base.stdout.copy(truncated = true))
+          case "stderr-truncated" => base.copy(stderr = base.stderr.copy(truncated = true))
+          case "empty" => base.copy(stdout = ProcessExecutionCapture(Vector.empty, 0L, false))
+          case "invalid-pdf" => base.copy(stdout = ProcessExecutionCapture(Vector[Byte](1, 2, 3), 3L, false))
+          case "byte-limit" => base.copy(stdout = base.stdout.copy(byteCount = 64L * 1024 * 1024 + 1L))
+          case _ => base.copy(stdout = base.stdout.copy(byteCount = base.stdout.byteCount + 1L))
+        }
+        val profile = _profile(result)
+        val component = _component_under_test(profile)
+        given ExecutionContext = component.logic.executionContext()
+        val dir = Files.createTempDirectory("toolchain-managed-payload")
+        val svg = dir.resolve("page.svg")
+        val out = dir.resolve("print.pdf")
+        Files.writeString(svg, "<svg/>")
+        Files.writeString(out, "existing output")
 
-      When("convertSvgPagesToPdf invokes the failing command")
-      val record = _operation_record(
-        component,
-        "convertSvgPagesToPdf",
-        "svgFiles" -> svg.toString,
-        "out" -> out.toString,
-        "dockerCommand" -> failingdocker.toString
-      )
+        When("the actual action validates the process capture")
+        val record = _operation_record(component, "convertSvgPagesToPdf",
+          "svgFiles" -> svg.toString, "out" -> out.toString, "dockerImage" -> _image)
 
-      Then("the response identifies the failure as a toolchain execution failure")
-      record.getBoolean("valid") shouldBe Some(false)
-      record.getString("failureKind") shouldBe Some("execution-failed")
-      record.getString("message").getOrElse("") should include ("toolchain command failed with exit 23")
-      Files.exists(out) shouldBe false
-    }
-
-    "use the Textus toolchain release image by default" in {
-      Given("a ToolchainRunner component and a fake docker command")
-      val component = _component_under_test()
-      given ExecutionContext = component.logic.executionContext()
-      val dir = Files.createTempDirectory("textus-toolchain-runner-default-image-spec")
-      val svg = dir.resolve("page.svg")
-      val out = dir.resolve("print.pdf")
-      val fakedocker = _fake_docker(dir)
-      Files.writeString(svg, """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"/>""", StandardCharsets.UTF_8)
-
-      When("convertSvgToPdf is executed without dockerImage")
-      val record = _operation_record(
-        component,
-        "convertSvgToPdf",
-        "svg" -> svg.toString,
-        "out" -> out.toString,
-        "dockerCommand" -> fakedocker.toString
-      )
-
-      Then("the operation uses the toolchain image version that provides svg-pages-to-pdf")
-      record.getBoolean("valid") shouldBe Some(true)
-      record.getString("dockerImage") shouldBe Some("ghcr.io/asami/textus-toolchain:latest")
-      Files.readString(dir.resolve("fake-docker-args.txt"), StandardCharsets.UTF_8) should include ("ghcr.io/asami/textus-toolchain:latest")
+        Then("the invalid payload is an execution failure and no partial output is written")
+        record.getBoolean("valid") shouldBe Some(false)
+        record.getString("failureKind") shouldBe Some("execution-failed")
+        Files.readString(out) shouldBe "existing output"
+      }
     }
 
     "own the Textus toolchain Docker assets" in {
@@ -281,67 +382,82 @@ class ComponentFactorySpec extends AnyWordSpec with Matchers with GivenWhenThen 
     }
   }
 
-  private def _component_under_test(): impl.ToolchainRunnerPrimaryComponent = {
-    val bundlefactory = new impl.ComponentFactory()
-    val subsystem = RuntimeBindingAdmissionFixture.admit(
-      new Subsystem(
-        name = "toolchain-runner-spec",
-        configuration = ResolvedConfiguration(Configuration.empty, ConfigurationTrace.empty)
-      )
+  private def _result(): ProcessExecutionResult = {
+    val stderr = "secret stderr".getBytes(StandardCharsets.UTF_8).toVector
+    ProcessExecutionResult(ProcessExecutionTermination.Exited(0),
+      ProcessExecutionCapture(_pdf, _pdf.length.toLong, false),
+      ProcessExecutionCapture(stderr, stderr.length.toLong, false),
+      Vector.empty, 1L, "managed-pdf-test")
+  }
+
+  private def _profile(result: ProcessExecutionResult = _result()): ProcessExecutionTestProfile =
+    ProcessExecutionTestProfile(Map(_capability -> result))
+
+  private def _component_under_test(
+    profile: ProcessExecutionTestProfile,
+    mode: String = "configured"
+  ): impl.ToolchainRunnerPrimaryComponent = {
+    val names = Vector.tabulate(16)(index => f"page-${index + 1}%03d")
+    val prefix = Vector("run", "--rm", "--network", "none", "--mount",
+      "type=bind,src=.,target=/work,readonly", "-w", "/work")
+    val templates = (1 to 16).map { count =>
+      ProcessArgumentTemplate((Vector(_image, "svg-pages-to-pdf", "--out", "/dev/stdout") ++
+        names.take(count).map(_ + ".svg")).map(ProcessArgumentSlot.Literal.apply))
+    }.toSet
+    val limits = ProcessExecutionLimits(Some(1000L), Some(1000L), Some(100L),
+      Some(1L), Some(64L * 1024 * 1024), Some(1024L), Some(32L), Some(4096L),
+      Some(1L), Some(1L), Some(64L * 1024 * 1024))
+    val inputpaths = names.map(name => ProcessArtifactName.parseC(name).TAKE ->
+      WorkAreaRelativePath.parseC(name + ".svg").TAKE).toMap
+    val definition = ProcessProgramDefinition.fromRuntimeC(
+      _capability, "managed-pdf-test", "/test/runtime-owned-docker", prefix,
+      ProcessArgumentPolicy(prefix, admission = ProcessArgumentAdmission.Template,
+        permittedArgumentTemplates = templates), limits, Set.empty,
+      allowedinputfiles = inputpaths.keySet, allowedinputfilepaths = inputpaths
+    ).TAKE
+    val policy = ProcessExecutionPolicy.createC(if (mode == "unknown") Vector.empty else Vector(definition)).TAKE
+    val admission = ProcessExecutionAdmission.createC(policy,
+      if (mode == "no-grant") Vector.empty else Vector(ProcessExecutionGrant(_capability))).TAKE
+    GlobalContext.set(GlobalContext(WorkAreaSpace.create(RuntimeConfig.default)))
+    val runtime = ScopeContext(
+      kind = ScopeKind.Runtime, name = "managed-pdf-test-runtime", parent = None,
+      observabilitycontext = ExecutionContext.create().observability,
+      processexecutiondriveroption = Some(profile.driver),
+      processexecutionadmissionoption = if (mode == "unconfigured") None else Some(admission)
     )
+    val bundlefactory = new impl.ComponentFactory()
+    val subsystem = RuntimeBindingAdmissionFixture.admit(new Subsystem(
+      name = "toolchain-runner-spec",
+      configuration = ResolvedConfiguration(Configuration.empty, ConfigurationTrace.empty)
+    ))
     val bundle = bundlefactory.create(ComponentCreate(subsystem, ComponentOrigin.Main))
     subsystem.add(bundle.participants)
-    bundle.primary.asInstanceOf[impl.ToolchainRunnerPrimaryComponent]
+    val component = bundle.primary.asInstanceOf[impl.ToolchainRunnerPrimaryComponent]
+    component.withScopeContext(runtime)
+    component
+  }
+
+  private def _operation_result(
+    component: impl.ToolchainRunnerPrimaryComponent,
+    operation: String,
+    properties: (String, String)*
+  )(using ctx: ExecutionContext): Consequence[OperationResponse] = {
+    val request = Request.of(
+      component = ToolchainRunnerComponent.name, service = "Toolchain", operation = operation,
+      properties = properties.map { case (key, value) => Property(key, value, None) }.toList
+    )
+    component.logic.makeOperationRequest(request).flatMap { action =>
+      component.logic.executeAction(action.asInstanceOf[org.goldenport.cncf.action.Action], ctx)
+    }
   }
 
   private def _operation_record(
     component: impl.ToolchainRunnerPrimaryComponent,
     operation: String,
     properties: (String, String)*
-  )(using ctx: ExecutionContext): Record = {
-    val request = Request.of(
-      component = ToolchainRunnerComponent.name,
-      service = "Toolchain",
-      operation = operation,
-      properties = properties.map { case (k, v) => Property(k, v, None) }.toList
-    )
-    val action = component.logic.makeOperationRequest(request).TAKE
-    component.logic.executeAction(action.asInstanceOf[org.goldenport.cncf.action.Action], ctx).TAKE match {
+  )(using ctx: ExecutionContext): Record =
+    _operation_result(component, operation, properties*).TAKE match {
       case OperationResponse.RecordResponse(record) => record
       case other => fail(s"expected record response but got $other")
     }
-  }
-
-  private def _fake_docker(dir: Path): Path = {
-    val path = dir.resolve("fake-docker.sh")
-    val script =
-      s"""#!/bin/sh
-         |printf '%s\n' "$$@" > '${dir.resolve("fake-docker-args.txt").toString}'
-         |out=''
-         |prev=''
-         |for arg in "$$@"; do
-         |  if [ "$$prev" = '--out' ]; then out="$$arg"; fi
-         |  prev="$$arg"
-         |done
-         |if [ -z "$$out" ]; then out='output.pdf'; fi
-         |printf 'fake pdf\n' > "$$out"
-         |exit 0
-         |""".stripMargin
-    Files.writeString(path, script, StandardCharsets.UTF_8)
-    path.toFile.setExecutable(true)
-    path
-  }
-
-  private def _failing_docker(dir: Path): Path = {
-    val path = dir.resolve("failing-docker.sh")
-    Files.writeString(
-      path,
-      """#!/bin/sh
-        |exit 23
-        |""".stripMargin,
-      StandardCharsets.UTF_8
-    )
-    path.toFile.setExecutable(true)
-    path
-  }
 }
