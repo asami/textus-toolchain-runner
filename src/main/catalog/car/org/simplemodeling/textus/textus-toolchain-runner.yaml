@@ -3,8 +3,8 @@ kind: car
 namespace: org.simplemodeling.textus
 id: ToolchainRunner
 artifactId: textus-toolchain-runner
-recommended: 0.2.2
-latestStable: 0.2.2
+recommended: 0.2.3
+latestStable: 0.2.3
 status: active
 aliases: []
 tags: []
@@ -25,3 +25,18 @@ versions:
     checksum:
       sha256: 6646643cb7e3e2ddc661810072d3d64e83ba41bfcd0a26fd7e50295176dc15fd
     integrityKey: org.simplemodeling.textus:textus-toolchain-runner:0.2.2@sha256:6646643cb7e3e2ddc661810072d3d64e83ba41bfcd0a26fd7e50295176dc15fd
+  - version: 0.2.3
+    channel: stable
+    status: active
+    component: org.simplemodeling.textus.ToolchainRunner
+    publishedAt: 2026-12-27T12:46:09.804139+09:00
+    file: repository/car/org/simplemodeling/textus/textus-toolchain-runner/0.2.3/textus-toolchain-runner-0.2.3.car
+    runtime:
+      cncf:
+        minimum: 0.5.7
+        excluded: []
+        tested:
+          - 0.5.7
+    checksum:
+      sha256: dcbd9e1d67d4f8970a3a1cc522aed63c4e35057054aa09210d9fa9dbfabe54e9
+    integrityKey: org.simplemodeling.textus:textus-toolchain-runner:0.2.3@sha256:dcbd9e1d67d4f8970a3a1cc522aed63c4e35057054aa09210d9fa9dbfabe54e9
