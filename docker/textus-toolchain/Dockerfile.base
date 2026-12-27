@@ -1,0 +1,68 @@
+# syntax=docker/dockerfile:1
+ARG TOOLCHAIN_DEPS=textus-toolchain:dependencies
+ARG ANDROID_BASE_IMAGE=base
+FROM ${TOOLCHAIN_DEPS} AS base
+
+ARG TARGETARCH
+LABEL org.simplemodeling.toolchain.flutter.version="3.50.4"
+ENV FLUTTER_HOME=/opt/flutter \
+    FLUTTER_SUPPRESS_ANALYTICS=true \
+    ANDROID_HOME=/opt/android-sdk
+ENV PATH="${FLUTTER_HOME}/bin:${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/cmdline-tools/19.0/bin:${PATH}"
+
+RUN set -eu; \
+    test "$(dpkg --print-architecture)" = "$TARGETARCH"; \
+    git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$FLUTTER_HOME"; \
+    test "$(git -C "$FLUTTER_HOME" rev-parse HEAD)" = fd84ba6db81a704a5cc59ea539c3ecc244c930b3; \
+    flutter --version
+
+# GNU tar on emulated x86-64 can fail to create nested archive directories.
+# Use Python only for Flutter's gzip extraction during image construction.
+RUN <<'SH'
+set -eu
+if [ "$TARGETARCH" = amd64 ]; then
+    tools=$(mktemp -d)
+    cat > "$tools/tar" <<'PY'
+#!/usr/bin/env python3
+import os
+import sys
+import tarfile
+
+arguments = sys.argv[1:]
+if len(arguments) == 4 and arguments[0] == '-xzf' and arguments[2] == '-C':
+    with tarfile.open(arguments[1], mode='r:gz') as archive:
+        archive.extractall(arguments[3], filter='data')
+else:
+    os.execv('/usr/bin/tar', ['/usr/bin/tar', *arguments])
+PY
+    chmod 755 "$tools/tar"
+    PATH="$tools:$PATH" flutter precache --web
+    rm -r "$tools"
+else
+    flutter precache --web
+fi
+flutter config --no-analytics
+java -version
+javac -version
+install -d -m 1777 /native-tmp
+SH
+
+WORKDIR /work
+
+# Build locally from an SDK installed with the builder's accepted license.
+# This stage expects a Linux SDK tree as the android-sdk named build context.
+FROM ${ANDROID_BASE_IMAGE} AS android-local
+ARG TARGETARCH
+COPY --from=android-sdk / /opt/android-sdk/
+RUN set -eu; \
+    test "$TARGETARCH" = amd64; \
+    test -s "$ANDROID_HOME/platforms/android-36/android.jar"; \
+    grep -Ex 'AndroidVersion.ApiLevel *= *36' "$ANDROID_HOME/platforms/android-36/source.properties"; \
+    grep -Ex 'Pkg.Revision *= *36\.0\.0' "$ANDROID_HOME/build-tools/36.0.0/source.properties"; \
+    grep -Ex 'Pkg.Revision *= *28\.2\.13676358' "$ANDROID_HOME/ndk/28.2.13676358/source.properties"; \
+    "$ANDROID_HOME/build-tools/36.0.0/aapt2" version; \
+    "$ANDROID_HOME/build-tools/36.0.0/apksigner" version; \
+    sdkmanager --version; \
+    flutter precache --android
+
+FROM base AS release-base

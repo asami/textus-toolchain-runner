@@ -8,6 +8,14 @@ execution boundary for artifact-related tools that live in the Textus toolchain
 image. Cozy uses this image as a consumer; Docker image sources live in this
 repository under `docker/textus-toolchain`.
 
+## Base image for application builds
+
+Use `ghcr.io/asami/textus-toolchain:base-2026.12.23` as the `FROM` image for
+Textus application and release images. The tag covers Linux ARM64 and AMD64.
+The GHCR package requires read access. The release Dockerfile adds the Textus
+products and application assets.
+See the [toolchain image build guide](docker/textus-toolchain/README.md#reusable-application-development-base).
+
 ## Manual
 
 The canonical component developer manual is packaged in the CAR and served

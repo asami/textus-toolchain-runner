@@ -1,0 +1,52 @@
+# syntax=docker/dockerfile:1
+ARG TOOLCHAIN_BASE=ghcr.io/asami/textus-toolchain:base-2026.12.23@sha256:2047a93795a73610c69aecef6717e103ea68c42d5758586d73001a6ce7612a60
+
+FROM ${TOOLCHAIN_BASE} AS resolve
+RUN <<'SH'
+set -eu
+curl -fsSL https://github.com/coursier/coursier/releases/download/v2.1.24/coursier.jar -o /tmp/coursier.jar
+printf '%s  %s\n' 8c724dc204534353ea8263ba0af624979658f7ab62395f35b04f03ce5714f330 /tmp/coursier.jar | sha256sum -c -
+
+install_runtime() {
+    tool=$1
+    coordinate=$2
+    jar=$3
+    digest=$4
+    destination="/opt/textus/runtime/$tool"
+    mkdir -p "$destination/lib"
+    java -jar /tmp/coursier.jar fetch --classpath --no-default \
+        -r https://repo.maven.apache.org/maven2 \
+        -r https://www.simplemodeling.org/repository/maven \
+        "$coordinate" > /tmp/classpath
+    tr ':' '\n' < /tmp/classpath > /tmp/jars
+    while IFS= read -r input; do
+        installed="$destination/lib/${input##*/}"
+        test ! -e "$installed"
+        cp "$input" "$installed"
+        printf '%s\n' "$installed"
+    done < /tmp/jars > /tmp/installed-jars
+    paste -sd: /tmp/installed-jars > "$destination/classpath"
+    test -s "$destination/classpath"
+    printf '%s  %s\n' "$digest" "$destination/lib/$jar" | sha256sum -c -
+}
+
+install_runtime cozy org.simplemodeling:cozy_2.12:0.3.7 cozy_2.12-0.3.7.jar \
+    2e16b389df0d3c139d1987fd9821319327a76cd14da23086a31df4119fec0a74
+install_runtime cncf org.goldenport:goldenport-cncf_3:0.5.10 goldenport-cncf_3-0.5.10.jar \
+    7480589bbb9e9d93169cd21b78f3b92a76910d8a9dc965549c769f881edff965
+SH
+
+FROM ${TOOLCHAIN_BASE}
+LABEL org.simplemodeling.toolchain.cozy.version="0.3.7" \
+      org.simplemodeling.toolchain.cncf.version="0.5.10"
+COPY --from=resolve /opt/textus/runtime/ /opt/textus/runtime/
+COPY --chmod=0755 <<'SH' /usr/local/bin/cozy
+#!/bin/sh
+set -eu
+exec java -cp "$(cat /opt/textus/runtime/cozy/classpath)" cozy.Cozy "$@"
+SH
+COPY --chmod=0755 <<'SH' /usr/local/bin/cncf
+#!/bin/sh
+set -eu
+exec java -cp "$(cat /opt/textus/runtime/cncf/classpath)" org.goldenport.cncf.CncfMain "$@"
+SH
